@@ -1,0 +1,8 @@
+# Template for an operator-owned, locally managed named tunnel.
+tunnel: <TUNNEL_UUID>
+credentials-file: /absolute/private/path/<TUNNEL_UUID>.json
+ingress:
+  - hostname: agent.example.com
+    path: '^/(control|peer|rpc)$'
+    service: http://127.0.0.1:8787
+  - service: http_status:404

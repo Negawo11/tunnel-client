@@ -1,0 +1,23 @@
+{
+  "name": "suuqe-tunnel-client",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "prepare": "npm run build",
+    "prestart": "npm run build",
+    "pretest": "npm run build && dotnet build ../SuuqeDBBackend/TunnelRegistry.Local --nologo",
+    "test": "node --test test/pilot.test.js",
+    "start": "node cli.js"
+  },
+  "dependencies": {
+    "jose": "6.2.2",
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "5.9.3"
+  }
+}
