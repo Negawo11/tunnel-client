@@ -9,12 +9,12 @@
   },
   "scripts": {
     "build": "tsc && node kem/build.mjs",
-    "package:check": "npm run build && node scripts/package.ts",
+    "package:check": "npm run build && node --test test/cli.test.js && node scripts/package.ts",
     "typecheck": "tsc --noEmit",
     "prepare": "npm run build",
     "prestart": "npm run build",
     "pretest": "npm run build && dotnet build ../SuuqeDBBackend/TunnelRegistry.Local --nologo",
-    "test": "node --test test/pilot.test.js",
+    "test": "node --test test/cli.test.js test/pilot.test.js",
     "start": "node cli.js"
   },
   "dependencies": {

@@ -2,6 +2,12 @@
 
 This private pilot reads one synthetic inventory result. Each agent owns a stable HTTPS origin and independent RSA-8192 and SLH-DSA-SHAKE-256f signing keys. The registry authenticates preapproved operators and test users, proves control of both endpoints and signs a grant. Once a caller has the grant, the two agents communicate directly.
 
+## Give the client to your agent
+
+Run `npm start` in a terminal from the source checkout. It builds the client, prints a message to copy into a local coding agent and exits. Give the agent access to the project folder. Keep private keys, tokens and configuration contents out of chat. The self-test uses temporary keys and makes no connections.
+
+The CLI uses interactive stdin and stdout as a hint. Run `node cli.js handoff` to get the message in any environment, or `node cli.js --help` for the commands. With no command and redirected input or output, it prints usage immediately. Progress goes to the terminal on stderr. Commands that take credentials read a redirected file or pipe and never prompt for secrets.
+
 ## Install and run a client
 
 Use Node 24.15+ with OpenSSL 3.5+ and native SLH-DSA support. The npm distribution includes a precompiled helper as a version-matched optional dependency. Keep optional dependencies enabled. From an application that has installed the package, run `./node_modules/.bin/tunnel-client self-test` to verify the installation without networking or credentials. Replace `node cli.js` below with that command's executable path when using npm.

@@ -97,7 +97,15 @@ async function rawSession(origin: string, self: Identity, token: string) {
 }
 
 test('isolated registry and two loopback agents', { timeout: 240000 }, async t => {
-  const [issuer, alicePair, bobPair] = await Promise.all([keys(), keys(), keys()])
+  console.error('Generating three temporary RSA-8192 and SLH-DSA key pairs. This can take a minute or more.')
+  let ready = 0
+  async function generateTestKeys() {
+    const pair = await keys()
+    console.error(`Test key pairs ready  ${++ready}/3`)
+    return pair
+  }
+  const [issuer, alicePair, bobPair] = await Promise.all([generateTestKeys(), generateTestKeys(), generateTestKeys()])
+  console.error('Starting the local registry and two test agents…')
   const alice = await agent('alice', alicePair, issuer)
   const bob = await agent('bob', bobPair, issuer)
   const user = 'pilot-user'
