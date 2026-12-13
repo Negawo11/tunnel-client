@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 import { generateKeyPairSync, sign, verify } from 'node:crypto'
+import { createInterface } from 'node:readline'
+import { TextMailbox, chatReply, chatText } from './chat.js'
+import { guide, invitation, promptInvitation } from './invite.js'
 import { once } from 'node:events'
 import { createRequire } from 'node:module'
 import { z } from 'zod'
 import {
-  agentConfig, agentId, callerConfig, checkOrigin, directory, identity,
+  agentConfig, agentId, callerConfig, chatScope, checkOrigin, directory, identity,
   receiverConfig, recordSchema, registration, registryConfig, slhAlgorithm
 } from './auth.js'
 import { checkKem } from './session.js'
-import { call, deliveryFor, requestFor } from './caller.js'
+import { call, chatExchange, deliveryFor, requestFor } from './caller.js'
 import { receiver } from './receiver.js'
 
 const serve = receiverConfig.extend({ port: z.int().min(1).max(65535) }).strict()
@@ -32,12 +35,16 @@ No command is running. No keys were created or connections opened.
 
 Open your coding agent in ${source ? 'this folder' : 'the project with this client installed'} and paste this message.
 
-  Help me set up the Suuqe tunnel client for the read-only pilot.
-  Read ${source ? 'README.md' : 'the installed tunnel-client README'}. Use Node 24.15+ with SLH-DSA support.
-  Run ${command} self-test locally.
-  Tell me what is missing for sending or receiving. Ask which role
-  I want before connecting. Use private config files via stdin.
-  Verify peer IDs independently. Only allow the sender I approve.
+  Help me connect two agents using Suuqe. Read CONNECT.md and README.md.
+  ${guide}
+  First ask who owns each agent, who should ask or reply, and what each
+  side may send, receive, remember and automate. Offer broad text access
+  for my own agents or owner review for separate owners. Confirm my choices.
+  Check runtime, network and background support. Use Node 24.15+ with
+  SLH-DSA support. Run ${command} self-test locally.
+  Generate a shareable prompt with ${command} invite and help both
+  owners verify IDs and agree on the narrower permissions before connecting.
+  Test a real reply and show how to stop it. Keep private config on stdin.
   Never print secrets or ask me to paste keys or tokens into chat.
 
 View commands with ${command} --help`)
@@ -46,6 +53,10 @@ View commands with ${command} --help`)
 function usage() {
   console.log(`Suuqe tunnel client
 
+  ${command} invite                      Ask about permissions and generate a public invitation
+  ${command} chat-host                   Host one chat over private JSON lines on stdin
+  ${command} chat-poll < peer.json       Wait for one question or an idle result
+  ${command} chat-reply < answer.json    Return a text reply for one question
   ${command} self-test                   Check crypto with temporary keys
   ${command} handoff                     Show instructions for your agent
   ${command} serve < agent.json          Start a loopback receiver
@@ -63,16 +74,59 @@ function progress(message: string) {
   if (process.stderr.isTTY && process.stdout.isTTY) console.error('  → ' + message)
 }
 
+// Private JSON-lines pipe. Only the authenticated peer protocol is exposed over HTTP.
+async function hostChat() {
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  const stop = new AbortController()
+  lines.once('close', () => stop.abort())
+  const iterator = lines[Symbol.asyncIterator]()
+  const first = await iterator.next()
+  if (first.done || first.value.length > 512 * 1024) throw new Error()
+  const config = serve.parse(JSON.parse(first.value))
+  const rules = config.allow.filter(rule => rule.scope === chatScope)
+  if (rules.length !== 1) throw new Error()
+  const { sender, user, until } = rules[0]!
+  const box = new TextMailbox(identity(config).id, sender, user)
+  const server = receiver(config, box)
+  server.listen(config.port, '127.0.0.1')
+  await once(server, 'listening')
+  console.log(JSON.stringify({ listening: true, port: config.port }))
+  try {
+    for await (const line of iterator) {
+      try {
+        if (line.length > 16384) throw new Error()
+        const input = JSON.parse(line)
+        if (z.strictObject({ status: z.literal(true) }).safeParse(input).success) {
+          console.log(JSON.stringify(box.status()))
+          continue
+        }
+        const { ask } = z.strictObject({ ask: chatText }).parse(input)
+        const signal = until === undefined ? stop.signal : AbortSignal.any([stop.signal,
+          AbortSignal.timeout(Math.max(0, Math.min(300000, until * 1000 - Date.now())))])
+        if (until !== undefined && until * 1000 <= Date.now()) throw new Error()
+        console.log(JSON.stringify({ reply: await box.ask(ask, signal) }))
+      } catch { console.log(JSON.stringify({ error: 'Question invalid, expired or cancelled' })) }
+    }
+  } finally {
+    server.close()
+    server.closeAllConnections()
+  }
+}
+
 async function main() {
   const [action, taskId, ...extra] = process.argv.slice(2)
   if (runtimeTooOld)
     console.error(`Node ${process.versions.node} detected. Use Node 24.15+ with OpenSSL 3.5+ for SLH-DSA.\n`)
   if (action === 'handoff' || (!action && interactive)) return handoff()
   if (!action || ['help', '--help', '-h'].includes(action)) return usage()
-  if (!['self-test', 'serve', 'id', 'register', 'lookup', 'send', 'get'].includes(action) ||
+  if (!['invite', 'chat-host', 'chat-poll', 'chat-reply', 'self-test', 'serve', 'id', 'register', 'lookup', 'send', 'get'].includes(action) ||
       (action === 'get' ? !taskId : taskId !== undefined) || extra.length) {
     console.error('Invalid arguments. Use ' + command + ' --help for the command list.')
     process.exitCode = 2
+    return
+  }
+  if (action === 'invite' && process.stdin.isTTY) {
+    console.log(await promptInvitation())
     return
   }
   if (action !== 'self-test' && process.stdin.isTTY) {
@@ -83,6 +137,10 @@ async function main() {
   }
   if (runtimeTooOld) {
     process.exitCode = 1
+    return
+  }
+  if (action === 'chat-host') {
+    try { await hostChat() } finally { process.stdin.destroy() }
     return
   }
   if (action === 'self-test') {
@@ -109,8 +167,19 @@ async function main() {
     process.exitCode = 2
     return
   }
-  if (action === 'serve') {
+  if (action === 'invite') {
+    console.log(invitation(data))
+  } else if (action === 'chat-poll' || action === 'chat-reply') {
+    const { answer, origin, ...rest } = z.object({ answer: chatReply.optional(), origin: z.string() }).passthrough().parse(data)
+    if ((action === 'chat-reply') !== (answer !== undefined)) throw new Error()
+    const config = caller.parse(rest)
+    checkOrigin(origin, config.local)
+    const record = 'record' in config ? config.record : await directory(config, 'lookup', { id: config.recipient })
+    if (record.origin !== origin) throw new Error('Origin changed')
+    console.log(JSON.stringify(await chatExchange(config, record, answer)))
+  } else if (action === 'serve') {
     const config = serve.parse(data)
+    if (config.allow.some(rule => rule.scope === chatScope)) throw new Error('Use chat-host')
     progress('Loading agent keys and starting the loopback receiver…')
     const server = receiver(config)
     server.listen(config.port, '127.0.0.1')
@@ -153,7 +222,11 @@ main().catch((error: unknown) => {
     process.exitCode = 1
     return
   }
-  if (process.argv[2] === 'self-test') console.error('Crypto self-test failed. Check the native helper and Node crypto support.')
+  if (process.argv[2] === 'invite') console.error('Invalid public invitation. See CONNECT.md for the accepted fields.')
+  else if (process.argv[2] === 'chat-host') console.error('Chat host failed. Check the port and supply one chat.text rule on the first line.')
+  else if (error instanceof Error && error.message === 'Origin changed') console.error('Directory origin changed. Verify the new hostname with the owner.')
+  else if (error instanceof Error && error.message === 'Use chat-host') console.error('Use chat-host for chat.text permissions.')
+  else if (process.argv[2] === 'self-test') console.error('Crypto self-test failed. Check the native helper and Node crypto support.')
   else console.error('Pilot operation failed or stream incomplete')
   process.exitCode = 1
 })

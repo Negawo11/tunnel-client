@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { CompactEncrypt, compactDecrypt } from 'jose'
 import { z } from 'zod'
 import {
-  type CallerConfig, type DirectoryRecord, type Identity, type ReceiverConfig, agentId, decode, nonce, now,
+  accessScope, type CallerConfig, type DirectoryRecord, type Identity, type ReceiverConfig, agentId, decode, nonce, now,
   profile, proof, proofSchema, publicIdentity, publicKeys, requireValid, scope, userId, validNonce, verifyProof
 } from './auth.js'
 
@@ -54,7 +54,7 @@ export async function checkKem() {
 
 const accessSchema = z.strictObject({
   sender: publicIdentity, recipient: agentId, origin: z.string(), user: userId,
-  scope: z.literal(scope), issued: z.int(), exp: z.int()
+  scope: accessScope, issued: z.int(), exp: z.int()
 })
 export type Access = z.infer<typeof accessSchema>
 const helloSchema = z.strictObject({
@@ -94,6 +94,11 @@ export async function begin(self: Identity, access: Access) {
   }
 }
 
+export function authorized(config: ReceiverConfig, access: Access) {
+  return config.allow.some(rule => rule.sender === access.sender.id && rule.user === access.user &&
+    rule.scope === access.scope && (rule.until === undefined || rule.until >= access.exp))
+}
+
 // The requester signs a proposed access interval. Only the receiver can authorize it.
 export function authenticate(self: Identity, config: ReceiverConfig, body: string) {
   const hello = helloSchema.parse(JSON.parse(body))
@@ -101,8 +106,7 @@ export function authenticate(self: Identity, config: ReceiverConfig, body: strin
   const time = now()
   requireValid(validNonce(clientNonce) && access.recipient === self.id && access.origin === config.origin &&
     access.issued <= time && access.exp > time && access.exp - access.issued <= 60)
-  requireValid(config.allow.some(rule => rule.sender === access.sender.id && rule.user === access.user &&
-    rule.scope === access.scope && (rule.until === undefined || rule.until >= access.exp)))
+  requireValid(authorized(config, access))
   const publicKey = decode(kemKey, 1158)
   verifyProof(publicKeys(access.sender), hello.proof, 'hello', digest(JSON.stringify(access)), clientNonce, kemKey)
   return { publicKey, access, helloHash: digest(body), clientNonce }

@@ -1,3 +1,4 @@
+import type { TextMailbox } from './chat.js'
 import http from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -6,8 +7,8 @@ import {
   completed, getParams, immediateParams, pollSeconds, request as rpcRequest, rpcId, sendParams, working,
   type RpcReply, type Snapshot, type StreamEvent
 } from './protocol.js'
-import { type ReceiverConfig, checkOrigin, identity, requireValid, validNonce } from './auth.js'
-import { type Access, accept, authenticate, open, seal, type SessionKeys } from './session.js'
+import { type ReceiverConfig, chatScope, checkOrigin, identity, requireValid, validNonce } from './auth.js'
+import { type Access, accept, authenticate, authorized, open, seal, type SessionKeys } from './session.js'
 
 const duration = 2600
 interface StoredTask {
@@ -53,7 +54,9 @@ async function serveRpc(
   input: unknown,
   tasks: Map<string, StoredTask>,
   version: unknown,
-  prefer: http.IncomingHttpHeaders['prefer']
+  prefer: http.IncomingHttpHeaders['prefer'],
+  config: ReceiverConfig,
+  chat?: TextMailbox
 ) {
   const expires = access.exp * 1000
   async function reply(rpc: RpcReply) {
@@ -77,6 +80,23 @@ async function serveRpc(
   const error = (code: number, message: string) =>
     reply({ ...envelope, error: { code, message } })
   if (version !== '1.0') return error(-32009, 'Version not supported')
+
+  if (access.scope === chatScope) {
+    if (!chat) return error(-32601, 'Chat disabled')
+    const allowed = () => chat.matches(access) && authorized(config, access)
+    requireValid(allowed())
+    if (method === 'ChatPoll' && z.strictObject({}).safeParse(params).success) {
+      const stop = new AbortController()
+      response.once('close', () => stop.abort())
+      if (response.destroyed) return
+      const message = await chat.poll(stop.signal, access.exp, allowed)
+      requireValid(allowed())
+      return reply({ ...envelope, result: { message } })
+    }
+    if (method === 'ChatReply' && chat.accept(params))
+      return reply({ ...envelope, result: { accepted: true } })
+    return error(-32602, 'Chat request rejected')
+  }
 
   const owner = JSON.stringify([access.user, access.sender.id, access.recipient, access.scope])
   if (method === 'GetTask') {
@@ -138,7 +158,7 @@ async function serveRpc(
   response.end()
 }
 
-export function receiver(config: ReceiverConfig) {
+export function receiver(config: ReceiverConfig, chat?: TextMailbox) {
   checkOrigin(config.origin, config.local)
   const self = identity(config)
   const pending = new Map<string, PendingSession>()
@@ -152,6 +172,7 @@ export function receiver(config: ReceiverConfig) {
     if (request.url === '/peer') {
       requireValid(pending.size < 128 && seen.size < 1024)
       const hello = authenticate(self, config, raw)
+      if (hello.access.scope === chatScope) requireValid(chat?.matches(hello.access))
       const expires = hello.access.exp * 1000
       requireValid(!seen.has(hello.clientNonce) && Date.now() < expires)
       seen.add(hello.clientNonce)
@@ -183,7 +204,7 @@ export function receiver(config: ReceiverConfig) {
       const input = await open(session.keys.request, 0, raw)
       requireValid(Date.now() < session.until)
       await serveRpc(response, session.access, session.keys.response, input, tasks,
-        request.headers['a2a-version'], request.headers.prefer)
+        request.headers['a2a-version'], request.headers.prefer, config, chat)
     } finally {
       session.keys.destroy()
     }

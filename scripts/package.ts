@@ -56,7 +56,7 @@ try {
     name: root.name, type: 'module', bin: { 'tunnel-client': 'cli.js' },
     dependencies: root.dependencies, engines: root.engines,
     optionalDependencies: Object.fromEntries(targets.map(t => [nativeName(t), root.version]))
-  }, ['README.md', 'RELEASING.md', 'cloudflared.example.yml', 'cli.js', 'auth.js', 'caller.js', 'protocol.js', 'receiver.js', 'session.js'])
+  }, ['README.md', 'CONNECT.md', 'RELEASING.md', 'invite.js', 'cloudflared.example.yml', 'cli.js', 'auth.js', 'chat.js', 'caller.js', 'protocol.js', 'receiver.js', 'session.js'])
 
   const app = join(temporary, 'consumer')
   mkdirSync(app)

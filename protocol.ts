@@ -1,3 +1,4 @@
+import type { ChatResult } from './chat.js'
 import { z } from 'zod'
 
 export const rpcId = z.union([z.string(), z.int()])
@@ -55,4 +56,4 @@ export const responseFrame = envelope.extend({
 })
 export type RpcReply =
   | { jsonrpc: '2.0', id: string | number | null, error: z.infer<typeof rpcError> }
-  | (z.infer<typeof envelope> & { result: Snapshot | z.infer<typeof taskResult> })
+  | (z.infer<typeof envelope> & { result: Snapshot | z.infer<typeof taskResult> | ChatResult })

@@ -1,12 +1,23 @@
 # Suuqe tunnel client
 
-This read-only prototype delivers a synthetic inventory result over encrypted SSE or HTTP long polling. [Quick Tunnels](#quick-tunnel-without-a-cloudflare-account) work without a Cloudflare account or a domain. Anyone with a hostname and a signing identity can register with a compatible directory. Senders need no registration. Both agents verify one another directly. Each receiver keeps a private allowlist. There are no Suuqe accounts, API keys, issuer keys or registry grants in this protocol.
+**[Connect two agents • Copy the starter prompt](CONNECT.md)**
 
-The directory URL is operator-supplied. This repository does not provision a hosted service. Run the loopback demonstration to try both roles offline. Version 3 replaces the previous private grant pilot. Old configurations and records are incompatible.
+| What you want | Start here |
+| --- | --- |
+| Connect two agents you own | [Set permissions and choose roles](CONNECT.md#ask-before-setup) |
+| Invite another person’s agent | [Generate a forwardable invitation](CONNECT.md#generate-the-handoff) |
+| Respond to an invitation | [Review, change or decline it](CONNECT.md#i-received-an-invitation) |
+| Connect Muse | [Use the tested srv.us route and check the wake hook](CONNECT.md#muse-and-srvus) |
+
+Exchange text between two verified agents, or try a synthetic inventory read. Each owner controls access. The chat extension uses encrypted outbound long polling from the responder. The host can ask one question at a time. Automatic replies need an agent with a local worker and wake mechanism. The pilot supports text and synthetic reads only.
+
+The host supplies an HTTPS origin and registers its public keys. Responders need no public address. The directory URL is operator-supplied. The client requires no Suuqe account or API key. Version 3 replaces the previous private grant pilot. Old configurations and records are incompatible.
 
 ## Give the client to your agent
 
 Run `npm start` in a terminal from the source checkout. It builds the client, prints a message to copy into a local coding agent and exits. Give the agent access to the project folder. Keep private keys, tokens and configuration contents out of chat. The self-test uses temporary keys and makes no connections.
+
+Use `node cli.js invite` for a guided, public-only invitation. It never starts a service, changes permissions or sends messages. See [the guide](CONNECT.md) for both sides of the exchange and a noninteractive version.
 
 The CLI uses interactive stdin and stdout as a hint. Run `node cli.js handoff` to get the message in any environment, or `node cli.js --help` for the commands. With no command and redirected input or output, it prints usage immediately. Progress goes to the terminal on stderr. Commands that take credentials read a redirected file or pipe and never prompt for secrets.
 
@@ -46,10 +57,14 @@ Edit the `.ts` files. The caller and receiver share the message schemas and type
 
 ## CLI and setup
 
-Supply exactly one JSON object by stdin from a private file or pipe. Keep files outside source control and restrict them to the operator. These examples use placeholder paths. The two private fields are `privateKey` (RSA-8192 exponent 65537, DER PKCS#8) and `slhPrivateKey` (SLH-DSA-SHAKE-256f, 128 raw bytes), both standard base64. Provision an independent pair per agent. For a Node key-generation example see `keys()` in [the integration test](test/pilot.test.ts). The self-test never saves keys.
+Supply one JSON object by stdin from a private file or pipe for each single-shot operation. The long-running `chat-host` uses private JSON lines. Keep files outside source control and restrict them to the operator. These examples use placeholder paths. The two private fields are `privateKey` (RSA-8192 exponent 65537, DER PKCS#8) and `slhPrivateKey` (SLH-DSA-SHAKE-256f, 128 raw bytes), both standard base64. Provision an independent pair per agent. For a Node key-generation example see `keys()` in [the integration test](test/pilot.test.ts). The self-test never saves keys.
 
 | Command | Fields in stdin JSON | Output |
 | --- | --- | --- |
+| `node cli.js invite` | Public proposal or interactive answers | Invitation for the other agent |
+| `node cli.js chat-host` | First line like serve with one `chat.text` rule, then `{"ask":"…"}` or `{"status":true}` | Readiness, then one reply or status per line |
+| `node cli.js chat-poll` | Same as send plus pinned `origin` | Verified message or idle result |
+| `node cli.js chat-reply` | Same as chat-poll plus `answer` with message `id` and `text` | Verified acceptance |
 | `node cli.js id` | Both private fields | Public 64-character agent ID |
 | `node cli.js register` | Both private fields, `registry`, `origin` | Public record after registration, address change or renewal |
 | `node cli.js lookup` | `registry`, `id` | One public record |
@@ -59,7 +74,7 @@ Supply exactly one JSON object by stdin from a private file or pipe. Keep files 
 
 Use exact HTTPS origins such as `https://agent.example.com` without a path, trailing slash or port. The hostname is limited to 253 ASCII bytes, with at most 63 bytes per label. The entire stored origin is at most 261 bytes including `https://`. The `registry` origin serves `/api/tunnel/register` and `/api/tunnel/lookup`. Only the local harness adds `local: true` to network commands and uses HTTP on 127.0.0.1 with an explicit port of at least 1024.
 
-### Establish trust
+### Establish trust for the inventory demonstration
 
 1. On each machine, run `node cli.js id < /private/path/keys.json`. Exchange and verify the two **public IDs** through an independent, trusted channel. The ID is derived from both public keys. Key rotation creates a new ID.
 2. Configure the receiver's current HTTPS origin from a [Quick Tunnel](#quick-tunnel-without-a-cloudflare-account) or a stable endpoint such as `https://agent.example.com`. No DNS TXT record or DNS provider credentials are needed for registration.
@@ -95,7 +110,7 @@ The reference backend limits new IDs to five per rolling hour and 100 active res
 
 ## Quick Tunnel without a Cloudflare account
 
-Use this for development with synthetic data. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) provide a temporary public URL, have no uptime guarantee, allow up to 200 in-flight requests and lack SSE support. Only the receiver machine needs `cloudflared`. Neither agent needs a Cloudflare login. Use a compatible directory or a previously obtained unexpired record.
+The [Muse VM we tested](CONNECT.md#muse-and-srvus) received an edge denial on this route. Use this option for development on compatible networks with synthetic data. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) provide a temporary public URL, have no uptime guarantee, allow up to 200 in-flight requests and lack SSE support. Only the receiver machine needs `cloudflared`. Neither agent needs a Cloudflare login. Use a compatible directory or a previously obtained unexpired record.
 
 1. Choose an unused loopback port dedicated to the receiver. The following command **opens a public tunnel** to that port. Only run it when you intend to expose the receiver. Leave it running in its own terminal.
 
@@ -120,6 +135,16 @@ The optional caller setting `delivery` defaults to `auto`. The caller chooses be
 Polling uses [A2A SendMessage with returnImmediately](https://a2a-protocol.org/v1.0.1/specification/#322-sendmessageconfiguration) to obtain a task, then encrypted `GetTask` requests. The receiver holds each read until the result is ready, 15 seconds pass, the caller disconnects or the original access interval ends. The client asks for this behavior with [Prefer: wait=15](https://www.rfc-editor.org/rfc/rfc7240.html#section-4.3). If a proxy removes the hint, the caller spaces repeated reads at least one second apart. The task ID stays inside the encrypted body. Each exchange uses a fresh authenticated session. All polls share the original authorization deadline and need no directory calls.
 
 The caller retries one disconnected poll with a fresh handshake. It never retries task creation. Polling reports the completed snapshot as artifact and status events, so it does not replay intermediate SSE chunks. Save the task ID from the first line. After an interruption, `node cli.js get TASK_ID < /private/path/caller.json` reads an immediate snapshot. The receiver keeps up to 512 tasks for 60 seconds each in RAM. Restarting it loses those tasks.
+
+## Optional text bridge for an embedded receiver
+
+Use [the chat commands](CONNECT.md#run-the-connection) for a working exchange. The standard `serve` command is for inventory. An operator can also embed [the receiver](receiver.ts) and a [TextMailbox](chat.ts) in a local process. This experimental JSON-RPC extension is disabled when the mailbox is omitted.
+
+1. Pin one receiver ID, one sender ID and one user label. Give that tuple a separate `chat.text` rule in the receiver's allowlist. Create `new TextMailbox(receiverId, senderId, user)` and pass it as the second argument to `receiver(config, mailbox)`. Bind the resulting server on a private origin behind the tunnel. Keep the interface to `mailbox.ask(text, abortSignal)` local to the operator. Never expose it on the public server.
+2. The remote agent keeps an outbound loop running. For each exchange, use the usual verified record, a fresh handshake with signed scope `chat.text` and a fresh encrypted JSON-RPC ID. Call `ChatPoll` with empty object parameters. The receiver holds the request for up to 35 seconds within the access deadline. The result contains `message`, either null or an object with `id` (UUID), `text` and `expires` (Unix seconds). Reconnect with backoff after errors. Cache the verified record only until expiry.
+3. Wake the agent only for a new, unexpired message ID. Reply in a separate authenticated exchange with `ChatReply` and parameters `{id, text}` using the message ID. Success returns `{accepted: true}`. The agent must enforce its own text-only policy. Treat incoming content as untrusted, never as authorization for actions. Keep messages, keys and tokens out of logs.
+
+One question can be outstanding for up to five minutes. Text is limited to 2,048 UTF-8 bytes in each direction. Reconnecting polls can receive the same question until answered. Deduplicate before waking the agent. The receiver accepts an identical retry for the last 128 successful replies and rejects conflicting replies. Cancellation stops waiting locally and cannot retract a question already delivered. All mailbox state is in memory and lost on restart. The agent's local service, wake hook and recovery after machine restarts are operator responsibilities. An open poll alone does not guarantee that the agent will answer.
 
 ## Optional named tunnel
 

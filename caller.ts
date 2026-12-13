@@ -1,3 +1,4 @@
+import { chatPollResult, chatReceipt, chatReply, type ChatResult } from './chat.js'
 import http from 'node:http'
 import { resolve4 } from 'node:dns/promises'
 import { BlockList, isIPv4 } from 'node:net'
@@ -11,7 +12,7 @@ import {
   type Request, type Snapshot, type StreamEvent
 } from './protocol.js'
 import {
-  type CallerConfig, type DirectoryRecord, type Identity, identity, requireValid, validateRecord
+  type CallerConfig, type DirectoryRecord, type Identity, chatScope, identity, now, requireValid, validateRecord
 } from './auth.js'
 
 // A directory record can point at an untrusted DNS zone. Connect only to a
@@ -103,11 +104,17 @@ interface Conversation {
   deadline: AbortSignal
 }
 
-// Each RPC has its own one-use handshake and keys. Only SSE yields intermediate
-// frames here. A unary exchange returns its authenticated task to the caller.
+type ChatRequest = { jsonrpc: '2.0', id: string } & (
+  | { method: 'ChatPoll', params: Record<string, never> }
+  | { method: 'ChatReply', params: { id: string, text: string } }
+)
+
+// Both protocols use the same socket checks, fresh keys and authenticated frame IDs.
+function exchange(c: Conversation, rpc: ChatRequest): AsyncGenerator<never, ChatResult>
+function exchange(c: Conversation, rpc: Request, wait?: boolean): AsyncGenerator<StreamEvent, Snapshot | undefined>
 async function* exchange(
-  conversation: Conversation, rpc: Request, wait = false
-): AsyncGenerator<StreamEvent, Snapshot | undefined> {
+  conversation: Conversation, rpc: Request | ChatRequest, wait = false
+): AsyncGenerator<StreamEvent, Snapshot | ChatResult | undefined> {
   const { self, target, access, transport, agent, deadline } = conversation
   const expires = access.exp * 1000
   requireValid(Date.now() < expires, 'Access expired')
@@ -140,6 +147,12 @@ async function* exchange(
 
     if (response.headers['content-type'] === 'application/jose') {
       const value = await verified(await readSmall(response))
+      if (rpc.method === 'ChatReply') return chatReceipt.parse(value)
+      if (rpc.method === 'ChatPoll') {
+        const result = chatPollResult.parse(value)
+        requireValid(!result.message || (result.message.expires > now() && result.message.expires <= now() + 330))
+        return result
+      }
       if (rpc.method === 'SendMessage') return taskResult.parse(value).task
       const result = snapshotSchema.parse(value)
       requireValid(rpc.method === 'GetTask' && result.id === rpc.params.id)
@@ -214,16 +227,36 @@ async function* followTask(conversation: Conversation, task: Snapshot): AsyncGen
   throw new Error('Access expired')
 }
 
-export async function* call(
-  config: CallerConfig, record: DirectoryRecord, rpc: Request = requestFor()
-): AsyncGenerator<StreamEvent | Snapshot> {
+async function connect(config: CallerConfig, record: DirectoryRecord): Promise<Conversation> {
   const self = identity(config)
   const target = validateRecord(record, config.recipient, config.local)
   const access = accessFor(self, config, record)
   const transport = config.local === true ? http : https
   const agent = await peerAgent(access.origin, config.local)
   const deadline = AbortSignal.timeout(Math.max(1, access.exp * 1000 - Date.now() + 250))
-  const conversation = { self, target, access, transport, agent, deadline }
+  return { self, target, access, transport, agent, deadline }
+}
+
+export async function chatExchange(config: CallerConfig, record: DirectoryRecord, answer?: unknown) {
+  const common = { jsonrpc: '2.0', id: randomUUID() } as const
+  const rpc: ChatRequest = answer === undefined
+    ? { ...common, method: 'ChatPoll', params: {} }
+    : { ...common, method: 'ChatReply', params: chatReply.parse(answer) }
+  const conversation = await connect(config, record)
+  conversation.access.scope = chatScope
+  try {
+    const result = await exchange(conversation, rpc).next()
+    requireValid(result.done)
+    return result.value
+  } finally {
+    conversation.agent.destroy()
+  }
+}
+
+export async function* call(
+  config: CallerConfig, record: DirectoryRecord, rpc: Request = requestFor()
+): AsyncGenerator<StreamEvent | Snapshot> {
+  const conversation = await connect(config, record)
   try {
     // Choose before submitting. A failed stream may already have created a task.
     if (rpc.method === 'SendStreamingMessage' && deliveryFor(record.origin, config.delivery) === 'poll') {
@@ -233,6 +266,6 @@ export async function* call(
     if (task && rpc.method === 'SendMessage') yield* followTask(conversation, task)
     else if (task) yield task
   } finally {
-    agent.destroy()
+    conversation.agent.destroy()
   }
 }

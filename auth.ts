@@ -4,6 +4,8 @@ import { z } from 'zod'
 
 export const profile = 'suuqe-tunnel-v3'
 export const scope = 'inventory.read'
+export const chatScope = 'chat.text'
+export const accessScope = z.enum([scope, chatScope])
 export const slhAlgorithm = 'slh-dsa-shake-256f'
 export const lifetime = 30 * 86400
 export const now = () => Math.floor(Date.now() / 1000)
@@ -17,7 +19,7 @@ export const registryConfig = z.object({ registry: field, local: z.boolean().opt
 export const agentConfig = z.object({ privateKey: field, slhPrivateKey: field })
 export const receiverConfig = agentConfig.extend({
   origin: field, local: z.boolean().optional(),
-  allow: z.array(z.strictObject({ sender: agentId, user: userId, scope: z.literal(scope), until: z.int().positive().optional() }))
+  allow: z.array(z.strictObject({ sender: agentId, user: userId, scope: accessScope, until: z.int().positive().optional() }))
     .max(1024).default([])
 })
 export const publicIdentity = z.strictObject({ id: agentId, publicKey: field, slhPublicKey: field })

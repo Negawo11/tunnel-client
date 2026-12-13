@@ -16,6 +16,9 @@ import {
   type Identity, type ReceiverConfig, type DirectoryRecord
 } from '../auth.js'
 import { type Access, accessFor, accept, authenticate, begin, finish, open, seal } from '../session.js'
+import { TextMailbox } from '../chat.js'
+import { receiver } from '../receiver.js'
+import { chatScope } from '../auth.js'
 import { call, publicAddress, requestFor } from '../caller.js'
 
 async function keys() {
@@ -244,6 +247,79 @@ test('public directory and receiver-owned access on loopback', { timeout: 240000
   assert.equal((await raw('register', signed)).status, 409)
   assert.equal((await raw('lookup', { id: sender.id })).status, 404)
   t.diagnostic('CLI moved an active ID to the receiver’s new origin. Replaying the previous address failed')
+  await t.test('chat requires its own signed scope, user and matching reply', async () => {
+    const addr = await endpoint()
+    const box = new TextMailbox(recipient.id, sender.id, user)
+    const config: ReceiverConfig = { ...bob, ...addr, allow: [
+      ...allow, { sender: sender.id, user, scope: chatScope },
+      { sender: sender.id, user: 'other', scope: chatScope }
+    ] }
+    const server = receiver(config, box)
+    server.listen(addr.port, '127.0.0.1')
+    await once(server, 'listening')
+    const session = (name: string, selected: Access['scope']) => rawSession(addr.origin, sender,
+      record, { ...accessFor(sender, caller, record), origin: addr.origin, user: name, scope: selected })
+    const rpc = async (selected: Access['scope'], method: string, params: object) => {
+      const s = await session(user, selected)
+      try {
+        const req = { jsonrpc: '2.0', id: 'r', method, params }
+        const response = await s.send(await seal(s.keys.request, 0, req))
+        assert.equal(response.status, 200)
+        return await open(s.keys.response, 0, await response.text()) as {
+          result?: { message?: { id: string, text: string }, accepted?: boolean }, error?: unknown }
+      } finally { s.keys.destroy() }
+    }
+    const abort = new AbortController()
+    try {
+      await assert.rejects(session('other', chatScope), /403/)
+      assert.ok((await rpc(scope, 'ChatPoll', {})).error)
+      assert.ok((await rpc(chatScope, 'SendStreamingMessage', requestFor().params)).error)
+      const answer = box.ask('Hello', abort.signal)
+      void answer.catch(() => {})
+      const { result } = await rpc(chatScope, 'ChatPoll', {})
+      assert.equal(result?.message?.text, 'Hello')
+      const reply = { id: result.message.id, text: 'Greetings' }
+      assert.ok((await rpc(scope, 'ChatReply', reply)).error)
+      assert.ok((await rpc(chatScope, 'ChatReply', reply)).result?.accepted)
+      assert.equal(await answer, 'Greetings')
+    } finally {
+      abort.abort()
+      server.close()
+      server.closeAllConnections()
+    }
+  })
+  await t.test('chat CLIs deliver a question and accept a correlated reply over private pipes', async () => {
+    const child = spawn(process.execPath, ['cli.js', 'chat-host'], { stdio: ['pipe', 'pipe', 'inherit'] })
+    const done = once(child, 'exit')
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+    const next = async () => {
+      const event = await lines.next()
+      assert.ok(!event.done)
+      return JSON.parse(event.value)
+    }
+    const write = (data: object) => child.stdin.write(JSON.stringify(data) + '\n')
+    try {
+      write({ ...b, ...bob, allow: [{ sender: sender.id, user, scope: chatScope }] })
+      assert.ok((await next()).listening)
+      const peer = { ...caller, origin: b.origin }
+      const changed = cli(['chat-poll'], { ...peer, origin: a.origin })
+      assert.equal((await changed.exited)[0], 1)
+      const poll = cli(['chat-poll'], peer)
+      write({ ask: 'Can you hear me?' })
+      const { message } = JSON.parse(await poll.line())
+      assert.equal((await poll.exited)[0], 0)
+      assert.equal(message.text, 'Can you hear me?')
+      const answer = { id: message.id, text: 'Yes, verified.' }
+      const accepted = await run(['chat-reply'], { ...peer, answer })
+      assert.equal(JSON.parse(accepted).accepted, true)
+      assert.deepEqual(await next(), { reply: answer.text })
+      write({ status: true })
+      const status = await next()
+      assert.ok(status.lastPoll > 0 && !status.pending)
+      child.stdin.end()
+      assert.equal((await done)[0], 0)
+    } finally { if (child.exitCode === null) child.kill() }
+  })
   const deny = cli(['serve'], { ...alice, ...a })
   await deny.line()
   const listener = cli(['serve'], target)
