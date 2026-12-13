@@ -2,12 +2,12 @@ import http from 'node:http'
 import https from 'node:https'
 import { randomUUID } from 'node:crypto'
 import type { Socket } from 'node:net'
-import { z } from 'zod'
+import { begin, finish, open, seal, type SessionKeys } from './session.js'
 import {
   completed, responseFrame, snapshotSchema, streamEvent, working,
   type Request, type Snapshot, type StreamEvent
 } from './protocol.js'
-import { type CallerConfig, checkOrigin, identity, nonce, proof, requireValid, validNonce, verifyGrant, verifyProof } from './auth.js'
+import { type CallerConfig, checkOrigin, identity, requireValid, verifyGrant } from './auth.js'
 
 function post(
   transport: typeof http | typeof https,
@@ -21,7 +21,7 @@ function post(
   return new Promise<http.IncomingMessage>((resolve, reject) => {
     const request = transport.request(url, {
       method: 'POST', agent, signal,
-      headers: { ...headers, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
+      headers: { ...headers, 'Content-Length': Buffer.byteLength(body) }
     }, response => {
       if (response.statusCode !== 200) {
         response.destroy()
@@ -43,7 +43,7 @@ async function readSmall(response: http.IncomingMessage) {
   let raw = ''
   for await (const chunk of response.setEncoding('utf8')) {
     raw += chunk
-    requireValid(raw.length <= 16384)
+    requireValid(raw.length <= 73728)
   }
   return raw
 }
@@ -57,49 +57,45 @@ export function requestFor(taskId?: string | null): Request {
   }
 }
 
-const peerResponse = z.object({ challenge: z.string(), proof: z.string() })
-
 export async function* call(
   config: CallerConfig, token: string, rpc: Request = requestFor()
 ): AsyncGenerator<StreamEvent | Snapshot> {
   const self = identity(config)
   const grant = await verifyGrant(token, self, config.recipient)
-  requireValid(grant.sender === self.id && grant.senderKey === self.pin && grant.sub === config.user)
+  requireValid(grant.sender === self.id && grant.senderKey === self.pin &&
+    grant.senderSlhKey === self.slhPin && grant.sub === config.user)
   checkOrigin(grant.origin, config.local)
   const transport = config.local === true ? http : https
   const agent = new transport.Agent({ keepAlive: true, maxSockets: 1 })
   const expires = grant.exp * 1000
   const deadline = AbortSignal.timeout(Math.max(1, expires - Date.now() + 250))
-  const clientNonce = nonce()
-  const headers = { Authorization: 'Bearer ' + token, 'X-Client-Nonce': clientNonce }
-
+  const handshake = await begin(self, token)
+  let keys: SessionKeys | undefined
   try {
     const hello = await post(transport, agent, grant.origin + '/peer', {
-      ...headers, 'X-Proof': proof(self.key, 'hello', token, clientNonce)
-    }, '{}', AbortSignal.any([deadline, AbortSignal.timeout(5000)]))
+      'Content-Type': 'application/json'
+    }, handshake.body, AbortSignal.any([deadline, AbortSignal.timeout(5000)]))
     const socket = hello.socket
-    const peer = peerResponse.parse(JSON.parse(await readSmall(hello)))
-    requireValid(socket && validNonce(peer.challenge))
-    verifyProof(grant.target, peer.proof, 'peer', token, clientNonce, peer.challenge)
-    requireValid(Date.now() < expires)
-    const body = JSON.stringify(rpc)
-    const signature = proof(self.key, 'POST /rpc', token, clientNonce, peer.challenge, body)
+    const session = await finish(handshake, grant, await readSmall(hello))
+    handshake.secretKey.fill(0)
+    keys = session.keys
+    requireValid(socket && Date.now() < expires)
+    const body = await seal(keys.request, 0, rpc)
     const response = await post(transport, agent, grant.origin + '/rpc', {
-      ...headers, 'X-Challenge': peer.challenge, 'X-Proof': signature, 'A2A-Version': '1.0',
-      Accept: 'text/event-stream, application/json'
+      'X-Session': session.sessionId, 'A2A-Version': '1.0',
+      'Content-Type': 'application/jose', Accept: 'text/event-stream, application/jose'
     }, body, deadline, socket)
     let sequence = 0
-    function verified(raw: string, signed: unknown): unknown {
-      verifyProof(grant.target, signed, 'response', signature, sequence++, raw)
+    async function verified(compact: string): Promise<unknown> {
+      const frame = responseFrame.parse(await open(session.keys.response, sequence++, compact))
       requireValid(Date.now() < expires, 'Grant expired')
-      const frame = responseFrame.parse(JSON.parse(raw))
       requireValid(frame.id === rpc.id)
       if (frame.error) throw new Error('RPC error ' + frame.error.code)
       return frame.result
     }
 
-    if (response.headers['content-type'] === 'application/json') {
-      const result = snapshotSchema.parse(verified(await readSmall(response), response.headers['x-proof']))
+    if (response.headers['content-type'] === 'application/jose') {
+      const result = snapshotSchema.parse(await verified(await readSmall(response)))
       requireValid(rpc.method === 'GetTask' && result.id === rpc.params.id)
       yield result
       return
@@ -112,10 +108,10 @@ export async function* call(
       requireValid(pending.length <= 32768)
       while (pending.includes('\n\n')) {
         const end = pending.indexOf('\n\n')
-        const match = /^: proof ([\w-]{86})\ndata: (.+)$/.exec(pending.slice(0, end))
+        const match = /^data: (.+)$/.exec(pending.slice(0, end))
         pending = pending.slice(end + 2)
-        requireValid(match?.[2])
-        const event = streamEvent.parse(verified(match[2], match[1]))
+        requireValid(match?.[1])
+        const event = streamEvent.parse(await verified(match[1]))
         if (!task) {
           requireValid('task' in event && event.task.status.state === working)
           task = event.task
@@ -130,6 +126,8 @@ export async function* call(
     }
     throw new Error('Stream interrupted before completion')
   } finally {
+    handshake.secretKey.fill(0)
+    keys?.destroy()
     agent.destroy()
   }
 }

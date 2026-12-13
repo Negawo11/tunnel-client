@@ -11,5 +11,5 @@
     "noEmitOnError": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["*.ts", "test/**/*.ts"]
+  "include": ["*.ts", "test/**/*.ts", "scripts/**/*.ts"]
 }

@@ -1,6 +1,9 @@
+#!/usr/bin/env node
+import { generateKeyPairSync, sign, verify } from 'node:crypto'
 import { once } from 'node:events'
 import { z } from 'zod'
-import { agentConfig, callerConfig, directory, permission, registryConfig, scope } from './auth.js'
+import { agentConfig, callerConfig, directory, permission, registryConfig, scope, slhAlgorithm } from './auth.js'
+import { checkKem } from './session.js'
 import { call, requestFor } from './caller.js'
 import { receiver } from './receiver.js'
 
@@ -15,6 +18,14 @@ const caller = z.union([
 
 async function main() {
   const [action, taskId] = process.argv.slice(2)
+  if (action === 'self-test') {
+    await checkKem()
+    const { publicKey, privateKey } = generateKeyPairSync(slhAlgorithm)
+    const message = Buffer.from('tunnel-client self-test')
+    if (!verify(null, message, publicKey, sign(null, message, privateKey))) throw new Error()
+    console.log('NTRU Prime and SLH-DSA self-test passed')
+    return
+  }
   let input = ''
   for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk
   const data: unknown = JSON.parse(input)

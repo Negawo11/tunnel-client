@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { type KeyObject, createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPair, generateKeyPairSync, sign } from 'node:crypto'
+import { promisify } from 'node:util'
 import { once } from 'node:events'
 import http from 'node:http'
 import { type Server, type Socket, createServer } from 'node:net'
@@ -9,12 +10,16 @@ import test, { type TestContext } from 'node:test'
 import { z } from 'zod'
 import { snapshotSchema, streamEvent } from '../protocol.js'
 import { SignJWT, decodeJwt } from 'jose'
-import { directory, identity, nonce, permission, proof } from '../auth.js'
+import { directory, identity, nonce, permission, profile, slhAlgorithm, type Identity, verifyGrant } from '../auth.js'
+import { accept, authenticate, begin, finish, open, seal } from '../session.js'
 import { call, requestFor } from '../caller.js'
 
-function keys() {
-  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+async function keys() {
+  const { privateKey, publicKey } = await promisify(generateKeyPair)('rsa', { modulusLength: 8192 })
+  const slh = generateKeyPairSync(slhAlgorithm)
   return {
+    slhPrivateKey: slh.privateKey.export({ format: 'raw-private' }).toString('base64'),
+    slhPublicKey: slh.publicKey.export({ format: 'raw-public' }).toString('base64'),
     privateKey: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
     publicKey: publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
   }
@@ -28,7 +33,9 @@ function portOf(server: Server) {
   return address.port
 }
 
-async function agent(id: string, issuerKey: string) {
+type Keys = Awaited<ReturnType<typeof keys>>
+
+async function agent(id: string, pair: Keys, issuer: Keys) {
   const listener = createServer()
   listener.listen(0, '127.0.0.1')
   await once(listener, 'listening')
@@ -36,7 +43,7 @@ async function agent(id: string, issuerKey: string) {
   listener.close()
   await once(listener, 'close')
   return {
-    id, issuerKey, ...keys(), port, local: true, origin: 'http://127.0.0.1:' + port,
+    id, issuerKey: issuer.publicKey, issuerSlhKey: issuer.slhPublicKey, ...pair, port, local: true, origin: 'http://127.0.0.1:' + port,
     operatorToken: nonce()
   }
 }
@@ -62,34 +69,45 @@ function start(t: TestContext, command: string, args: string[], config: object,
   }
 }
 
-async function rawSession(origin: string, key: KeyObject, grant: string) {
-  const clientNonce = nonce()
-  const headers = {
-    authorization: 'Bearer ' + grant, 'x-client-nonce': clientNonce,
-    'x-proof': proof(key, 'hello', grant, clientNonce), 'content-type': 'application/json'
-  }
-  const hello = await fetch(origin + '/peer', { method: 'POST', headers, body: '{}' })
-  if (!hello.ok) throw new Error('Hello HTTP ' + hello.status)
-  const { challenge } = z.object({ challenge: z.string() }).parse(await hello.json())
-  const raw = JSON.stringify(requestFor())
-  const signed = proof(key, 'POST /rpc', grant, clientNonce, challenge, raw)
-  return (body = raw) => fetch(origin + '/rpc', {
-    method: 'POST', body, signal: AbortSignal.timeout(4500),
-    headers: { ...headers, 'x-proof': signed, 'x-challenge': challenge, 'a2a-version': '1.0' }
-  })
+function jwtOf(grant: string) {
+  return grant.split('.').slice(0, 3).join('.')
 }
 
-test('isolated registry and two loopback agents', { timeout: 30000 }, async t => {
-  const issuer = keys()
-  const alice = await agent('alice', issuer.publicKey)
-  const bob = await agent('bob', issuer.publicKey)
+function corrupt(value: string) {
+  return (value.startsWith('A') ? 'B' : 'A') + value.slice(1)
+}
+
+async function rawSession(origin: string, self: Identity, token: string) {
+  const hello = await begin(self, token)
+  const handshake = () => fetch(origin + '/peer', {
+    method: 'POST', body: hello.body, headers: { 'content-type': 'application/json' }
+  })
+  const response = await handshake()
+  if (!response.ok) throw new Error('Hello HTTP ' + response.status)
+  const grant = await verifyGrant(token, self, 'bob')
+  const { keys, sessionId } = await finish(hello, grant, await response.text())
+  hello.secretKey.fill(0)
+  const compact = await seal(keys.request, 0, requestFor())
+  assert.ok(!compact.includes('inventory') && !compact.includes('SendStreamingMessage'))
+  const send = (body = compact) => fetch(origin + '/rpc', {
+    method: 'POST', body, signal: AbortSignal.timeout(4500),
+    headers: { 'content-type': 'application/jose', 'x-session': sessionId, 'a2a-version': '1.0' }
+  })
+  return { handshake, send, keys, compact }
+}
+
+test('isolated registry and two loopback agents', { timeout: 240000 }, async t => {
+  const [issuer, alicePair, bobPair] = await Promise.all([keys(), keys(), keys()])
+  const alice = await agent('alice', alicePair, issuer)
+  const bob = await agent('bob', bobPair, issuer)
   const user = 'pilot-user'
   const userToken = nonce()
   const alternate = nonce()
   const pilot = {
-    signingKey: issuer.privateKey,
+    signingKey: issuer.privateKey, slhSigningKey: issuer.slhPrivateKey,
     agents: [alice, bob].map(a => ({
-      id: a.id, origin: a.origin, publicKey: a.publicKey, operatorHash: digest(a.operatorToken)
+      id: a.id, origin: a.origin, publicKey: a.publicKey, slhPublicKey: a.slhPublicKey,
+      operatorHash: digest(a.operatorToken)
     })),
     permissions: [
       { sender: alice.id, recipient: bob.id, user, userHash: digest(userToken) },
@@ -115,10 +133,12 @@ test('isolated registry and two loopback agents', { timeout: 30000 }, async t =>
     (await directory(caller, 'grant', { ...rule, ...overrides }, credential)).grant
 
   await assert.rejects(mint(), /403/)
-  const impostor = cli(['serve'], { ...bob, ...keys() })
-  await impostor.line()
-  await assert.rejects(directory(target, 'register', { sender: bob.id }, bob.operatorToken), /403/)
-  await impostor.stop()
+  for (const wrongKey of [{ privateKey: alice.privateKey }, { slhPrivateKey: alice.slhPrivateKey }]) {
+    const impostor = cli(['serve'], { ...bob, ...wrongKey })
+    await impostor.line()
+    await assert.rejects(directory(target, 'register', { sender: bob.id }, bob.operatorToken), /403/)
+    await impostor.stop()
+  }
   for (const a of [caller, target]) {
     const server = cli(['serve'], a)
     assert.match(await server.line(), /^Listening on 127\.0\.0\.1:/)
@@ -138,75 +158,96 @@ test('isolated registry and two loopback agents', { timeout: 30000 }, async t =>
   t.diagnostic('Denied impersonation, caller-selected origin, invalid identity, scope and TTL')
 
   const grant = await mint()
-  const aliceKey = identity(alice).key
-  await assert.rejects(rawSession(alice.origin, aliceKey, grant), /403/)
-  await assert.rejects(rawSession(bob.origin, identity(bob).key, grant), /403/)
+  const sender = identity(alice)
+  const recipient = identity(bob)
+  const authority = identity({ ...alice, ...issuer })
+  const jwt = jwtOf(grant)
+  const issue = async (changes: object) => {
+    const token = await new SignJWT({ ...decodeJwt(jwt), ...changes })
+      .setProtectedHeader({ alg: 'PS384' }).sign(authority.key)
+    const signature = sign(null, Buffer.from(profile + '\ngrant\n' + token), authority.slhKey)
+    return token + '.' + signature.toString('base64url')
+  }
+  await assert.rejects(verifyGrant(jwt, sender, bob.id))
+  await assert.rejects(verifyGrant(jwt + '.' + corrupt(grant.slice(jwt.length + 1)), sender, bob.id))
+  await assert.rejects(verifyGrant(grant, identity({ ...alice, issuerKey: bob.publicKey }), bob.id))
+  await assert.rejects(rawSession(alice.origin, sender, grant), /403/)
+  for (const wrongKey of [{ key: recipient.key }, { slhKey: recipient.slhKey }])
+    await assert.rejects(rawSession(bob.origin, { ...sender, ...wrongKey }, grant), /403/)
   await assert.rejects(call({ ...caller, recipient: alice.id }, grant).next())
-  const issuerKey = identity({ ...alice, ...issuer }).key
-  // Simulate a route change and tampering between the caller and the receiver.
-  // This fixture has the target key only so it can produce a valid handshake.
-  const bobKey = identity(bob).key
-  let mode = 'wrong-key'
+  await assert.rejects(rawSession(bob.origin, sender, await issue({ scope: 'inventory.write' })), /403/)
+  t.diagnostic('Both signatures required on registration, grants and caller proofs')
+
+  let mode = 'wrong-rsa'
   let helloSocket: Socket | undefined
   let rpcCount = 0
-  const proxy = http.createServer((req, res) => {
-    req.resume()
+  const proxy = http.createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req.setEncoding('utf8')) body += chunk
     if (req.url === '/peer') {
       helloSocket = req.socket
-      const challenge = nonce()
-      const key = mode === 'wrong-key' ? aliceKey : bobKey
-      const clientNonce = req.headers['x-client-nonce']
-      assert.ok(req.headers.authorization && typeof clientNonce === 'string')
-      const signed = proof(key, 'peer', req.headers.authorization.slice(7), clientNonce, challenge)
+      const self = { ...recipient, origin: 'http://127.0.0.1:' + portOf(proxy) }
+      const hello = await authenticate(self, body)
+      if (mode === 'wrong-rsa') self.key = sender.key
+      if (mode === 'wrong-slh') self.slhKey = sender.slhKey
+      const reply = await accept(self, hello)
+      reply.keys.destroy()
       if (mode === 'closed') res.setHeader('Connection', 'close')
-      res.end(JSON.stringify({ challenge, proof: signed }))
+      res.end(reply.body)
       return
     }
     rpcCount++
     assert.ok(req.socket === helloSocket)
-    const signature = req.headers['x-proof']
-    assert.ok(typeof signature === 'string')
-    const signed = proof(bobKey, 'response', signature, 0, '{}')
+    assert.ok(!body.includes('inventory'))
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-    res.end(': proof ' + signed + '\ndata: {"tampered":true}\n\n')
+    res.end('data: {"tampered":true}\n\n')
   })
   proxy.listen(0, '127.0.0.1')
   await once(proxy, 'listening')
   t.after(() => { proxy.close() })
-  const routed = await new SignJWT({
-    ...decodeJwt(grant), origin: 'http://127.0.0.1:' + portOf(proxy)
-  }).setProtectedHeader({ alg: 'ES256' }).sign(issuerKey)
+  const routed = await issue({ origin: 'http://127.0.0.1:' + portOf(proxy) })
+  await assert.rejects(call(caller, routed).next(), /verification failed/)
+  mode = 'wrong-slh'
   await assert.rejects(call(caller, routed).next(), /verification failed/)
   mode = 'closed'
   await assert.rejects(call(caller, routed).next(), /connection changed|verification failed/)
   assert.equal(rpcCount, 0)
   mode = 'tamper'
-  await assert.rejects(call(caller, routed).next(), /verification failed/)
+  await assert.rejects(call(caller, routed).next(), /JWE/)
   assert.equal(rpcCount, 1)
-  t.diagnostic('Withheld RPC on failed proof or changed socket and rejected an altered first event')
+  t.diagnostic('Withheld request on either wrong peer key or changed socket, rejected plaintext SSE')
 
-  const wrongScope = await new SignJWT({ ...decodeJwt(grant), scope: 'inventory.write' })
-    .setProtectedHeader({ alg: 'ES256' }).sign(issuerKey)
-  await assert.rejects(rawSession(bob.origin, aliceKey, wrongScope), /403/)
-
-  const send = await rawSession(bob.origin, aliceKey, grant)
-  assert.equal((await send('{}')).status, 403)
-  const stream = await send()
+  const altered = await rawSession(bob.origin, sender, grant)
+  const pieces = altered.compact.split('.')
+  assert.ok(pieces[3])
+  pieces[3] = corrupt(pieces[3])
+  assert.equal((await altered.send(pieces.join('.'))).status, 403)
+  assert.equal((await altered.send()).status, 403)
+  const fresh = await rawSession(bob.origin, sender, grant)
+  assert.equal((await fresh.handshake()).status, 403)
+  const stream = await fresh.send()
   assert.equal(stream.headers.get('content-type'), 'text/event-stream')
   assert.ok(stream.body)
   await stream.body.cancel()
-  assert.equal((await send()).status, 403)
-  t.diagnostic('Receiver denied wrong audience, signer, signed scope, altered request and replay')
+  assert.equal((await fresh.send()).status, 403)
+  t.diagnostic('Rejected modified ciphertext, replayed handshake and repeated RPC')
 
-  const short = await mint({ seconds: 2 })
-  const expires = z.int().parse(decodeJwt(short).exp) * 1000
-  const shortStream = await (await rawSession(bob.origin, aliceKey, short))()
-  const frames = await shortStream.text()
-  assert.match(frames, /TASK_STATE_WORKING/)
-  assert.doesNotMatch(frames, /artifactUpdate|TASK_STATE_COMPLETED/)
+  const short = await mint({ seconds: 3 })
+  const expires = z.int().parse(decodeJwt(jwtOf(short)).exp) * 1000
+  const brief = await rawSession(bob.origin, sender, short)
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, expires - Date.now() - 1500)))
+  const frames = await (await brief.send()).text()
   assert.ok(Math.abs(Date.now() - expires) < 500)
-  await assert.rejects(rawSession(bob.origin, aliceKey, short), /403/)
-  t.diagnostic('Receiver closed an open stream at expiry and denied reuse')
+  assert.ok(!frames.includes('TASK_STATE') && !frames.includes('apples'))
+  const firstFrame = /^data: (.+)\n\n$/.exec(frames)?.[1]
+  assert.ok(firstFrame)
+  const parsed = await open(brief.keys.response, 0, firstFrame)
+  assert.match(JSON.stringify(parsed), /TASK_STATE_WORKING/)
+  await assert.rejects(open(brief.keys.response, 1, firstFrame))
+  await assert.rejects(open(brief.keys.request, 0, firstFrame))
+  await assert.rejects(open(fresh.keys.response, 0, firstFrame))
+  await assert.rejects(rawSession(bob.origin, sender, short), /403/)
+  t.diagnostic('Encrypted stream ended at expiry, wrong sequence, direction and session rejected')
 
   const otherGrant = await mint({ user: 'other' }, alternate)
   const first = cli(['send'], caller)

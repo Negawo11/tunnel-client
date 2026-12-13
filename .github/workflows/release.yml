@@ -1,0 +1,116 @@
+name: Build and release npm packages
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish all six packages publicly to npm after verification
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: darwin-x64
+            runner: macos-15-intel
+          - target: darwin-arm64
+            runner: macos-15
+          - target: win32-x64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.x'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run package:check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-${{ matrix.target }}
+          path: dist/${{ matrix.target }}.tgz
+          if-no-files-found: error
+          retention-days: 3
+      - if: matrix.target == 'linux-x64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-client
+          path: dist/client.tgz
+          if-no-files-found: error
+          retention-days: 3
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: npm-*
+          merge-multiple: true
+          path: dist
+      - name: Check the exact release set before publishing
+        shell: bash
+        run: |
+          cd dist
+          targets=(linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64)
+          files=(*.tgz)
+          test "${#files[@]}" = 6
+          client=$(tar -xOf client.tgz package/package.json)
+          repo="git+https://github.com/$GITHUB_REPOSITORY.git"
+          version=$(jq -er .version <<<"$client")
+          scope=$(jq -er '.name | split("/")[0]' <<<"$client")
+          jq -e --arg repo "$repo" '.repository.url == $repo and (.optionalDependencies | length == 5)' <<<"$client"
+          for target in "${targets[@]}"; do
+            name="$scope/sntrup-$target"
+            jq -e --arg n "$name" --arg v "$version" '.optionalDependencies[$n] == $v' <<<"$client"
+            tar -xOf "$target.tgz" package/package.json |
+              jq -e --arg n "$name" --arg v "$version" --arg repo "$repo" --arg target "$target" '
+                .name == $n and .version == $v and .repository.url == $repo and
+                (.os[0] + "-" + .cpu[0]) == $target'
+          done
+          sha256sum ./*.tgz
+
+  publish:
+    needs: verify
+    if: >-
+      inputs.publish && github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      vars.NPM_PUBLISH_REPOSITORY == github.repository
+    environment: npm
+    concurrency: npm-publication
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.x'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: npm-*
+          merge-multiple: true
+          path: dist
+      - name: Publish tested helpers first and client last using npm trusted publishing
+        shell: bash
+        run: |
+          for package in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 client; do
+            npm publish "./dist/$package.tgz" --registry=https://registry.npmjs.org --ignore-scripts --access public --provenance
+          done
