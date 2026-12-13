@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { CompactEncrypt, compactDecrypt } from 'jose'
 import { z } from 'zod'
 import {
-  type Grant, type Identity, decode, nonce, profile, proof, proofSchema, requireValid,
-  validNonce, verifyGrant, verifyProof
+  type CallerConfig, type DirectoryRecord, type Identity, type ReceiverConfig, agentId, decode, nonce, now,
+  profile, proof, proofSchema, publicIdentity, publicKeys, requireValid, scope, userId, validNonce, verifyProof
 } from './auth.js'
 
 function resolveHelper() {
@@ -52,8 +52,13 @@ export async function checkKem() {
   requireValid(secret.equals(result.subarray(1039)))
 }
 
+const accessSchema = z.strictObject({
+  sender: publicIdentity, recipient: agentId, origin: z.string(), user: userId,
+  scope: z.literal(scope), issued: z.int(), exp: z.int()
+})
+export type Access = z.infer<typeof accessSchema>
 const helloSchema = z.strictObject({
-  token: z.string(), clientNonce: z.string(), kemKey: z.string(), proof: proofSchema
+  access: accessSchema, clientNonce: z.string(), kemKey: z.string(), proof: proofSchema
 })
 const replySchema = z.strictObject({
   sessionId: z.string(), ciphertext: z.string(), proof: proofSchema
@@ -63,26 +68,44 @@ function digest(input: string) {
   return createHash('sha512').update(input).digest('base64url')
 }
 
-export async function begin(self: Identity, token: string) {
+export function accessFor(self: Identity, config: CallerConfig, record: DirectoryRecord): Access {
+  const issued = now()
+  const exp = Math.min(record.until, issued + config.seconds)
+  requireValid(exp > issued)
+  return {
+    sender: self.peer, recipient: config.recipient, origin: record.origin, user: config.user,
+    scope, issued, exp
+  }
+}
+
+export async function begin(self: Identity, access: Access) {
   const clientNonce = nonce()
   const pair = await kem('keypair', Buffer.alloc(0), 1158 + 1763)
   const kemKey = pair.subarray(0, 1158).toString('base64')
   const secretKey = pair.subarray(1158)
-  const body = JSON.stringify({
-    token, clientNonce, kemKey, proof: await proof(self, 'hello', digest(token), clientNonce, kemKey)
-  })
-  return { body, secretKey }
+  try {
+    const body = JSON.stringify({
+      access, clientNonce, kemKey, proof: await proof(self, 'hello', digest(JSON.stringify(access)), clientNonce, kemKey)
+    })
+    return { body, secretKey }
+  } catch (error) {
+    secretKey.fill(0)
+    throw error
+  }
 }
 
-export async function authenticate(self: Identity, body: string) {
+// The requester signs a proposed access interval. Only the receiver can authorize it.
+export function authenticate(self: Identity, config: ReceiverConfig, body: string) {
   const hello = helloSchema.parse(JSON.parse(body))
-  requireValid(validNonce(hello.clientNonce))
-  const grant = await verifyGrant(hello.token, self, self.id)
-  requireValid(grant.origin === self.origin && grant.recipientKey === self.pin &&
-    grant.recipientSlhKey === self.slhPin)
-  const publicKey = decode(hello.kemKey, 1158)
-  verifyProof(grant.caller, hello.proof, 'hello', digest(hello.token), hello.clientNonce, hello.kemKey)
-  return { publicKey, grant, helloHash: digest(body), clientNonce: hello.clientNonce }
+  const { access, clientNonce, kemKey } = hello
+  const time = now()
+  requireValid(validNonce(clientNonce) && access.recipient === self.id && access.origin === config.origin &&
+    access.issued <= time && access.exp > time && access.exp - access.issued <= 60)
+  requireValid(config.allow.some(rule => rule.sender === access.sender.id && rule.user === access.user &&
+    rule.scope === access.scope && (rule.until === undefined || rule.until >= access.exp)))
+  const publicKey = decode(kemKey, 1158)
+  verifyProof(publicKeys(access.sender), hello.proof, 'hello', digest(JSON.stringify(access)), clientNonce, kemKey)
+  return { publicKey, access, helloHash: digest(body), clientNonce }
 }
 
 export async function accept(self: Identity, hello: Awaited<ReturnType<typeof authenticate>>) {
@@ -96,11 +119,11 @@ export async function accept(self: Identity, hello: Awaited<ReturnType<typeof au
   return { body, sessionId, keys: derive(sharedSecret, hello.helloHash, body) }
 }
 
-export async function finish(hello: Awaited<ReturnType<typeof begin>>, grant: Grant, body: string) {
+export async function finish(hello: Awaited<ReturnType<typeof begin>>, target: ReturnType<typeof publicKeys>, body: string) {
   const peer = replySchema.parse(JSON.parse(body))
   requireValid(validNonce(peer.sessionId))
   const helloHash = digest(hello.body)
-  verifyProof(grant.target, peer.proof, 'peer', helloHash, peer.sessionId, peer.ciphertext)
+  verifyProof(target, peer.proof, 'peer', helloHash, peer.sessionId, peer.ciphertext)
   const input = Buffer.concat([hello.secretKey, decode(peer.ciphertext, 1039)])
   try {
     const secret = await kem('decapsulate', input, 32)

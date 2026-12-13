@@ -1,29 +1,37 @@
 import { promisify } from 'node:util'
-import { type KeyObject, constants, createPrivateKey, createPublicKey, randomBytes, sign, verify } from 'node:crypto'
-import { jwtVerify } from 'jose'
+import { type KeyObject, constants, createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from 'node:crypto'
 import { z } from 'zod'
 
-const field = z.string().min(1)
-export const registryConfig = z.object({ registry: field, local: z.boolean().optional() })
-export const agentConfig = z.object({
-  id: field, origin: field, privateKey: field, issuerKey: field,
-  slhPrivateKey: field, issuerSlhKey: field, local: z.boolean().optional()
-})
-export const callerConfig = agentConfig.extend({ recipient: field, user: field })
-export type AgentConfig = z.infer<typeof agentConfig>
-export type CallerConfig = z.infer<typeof callerConfig>
-type RegistryConfig = z.infer<typeof registryConfig>
-
-interface Permission {
-  sender: string
-  recipient: string
-  user: string
-  scope: string
-}
-
+export const profile = 'suuqe-tunnel-v3'
 export const scope = 'inventory.read'
+export const slhAlgorithm = 'slh-dsa-shake-256f'
+export const lifetime = 30 * 86400
+export const now = () => Math.floor(Date.now() / 1000)
 export const nonce = () => randomBytes(32).toString('base64url')
 export const validNonce = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{43}$/.test(value)
+
+const field = z.string().min(1)
+export const agentId = z.string().regex(/^[0-9a-f]{64}$/)
+export const userId = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/)
+export const registryConfig = z.object({ registry: field, local: z.boolean().optional() })
+export const agentConfig = z.object({ privateKey: field, slhPrivateKey: field })
+export const receiverConfig = agentConfig.extend({
+  origin: field, local: z.boolean().optional(),
+  allow: z.array(z.strictObject({ sender: agentId, user: userId, scope: z.literal(scope), until: z.int().positive().optional() }))
+    .max(1024).default([])
+})
+export const publicIdentity = z.strictObject({ id: agentId, publicKey: field, slhPublicKey: field })
+export const recordSchema = publicIdentity.extend({ origin: field, issued: z.int(), until: z.int() })
+export const callerConfig = agentConfig.extend({
+  recipient: agentId, user: userId, local: z.boolean().optional(),
+  delivery: z.enum(['auto', 'sse', 'poll']).optional(),
+  seconds: z.int().min(2).max(60).default(60)
+})
+export type AgentConfig = z.infer<typeof agentConfig>
+export type ReceiverConfig = z.infer<typeof receiverConfig>
+export type CallerConfig = z.infer<typeof callerConfig>
+export type DirectoryRecord = z.infer<typeof recordSchema>
+type RegistryConfig = z.infer<typeof registryConfig>
 
 export function requireValid(ok: unknown, message = 'Peer verification failed'): asserts ok {
   if (!ok) throw new Error(message)
@@ -33,12 +41,11 @@ export function checkOrigin(origin: string, local?: boolean) {
   const url = new URL(origin)
   requireValid(url.origin === origin && (local === true
     ? url.protocol === 'http:' && url.hostname === '127.0.0.1' && Number(url.port) >= 1024
-    : url.protocol === 'https:' && !url.port && /^[a-z0-9.-]+\.[a-z]+$/.test(url.hostname)),
+    : url.protocol === 'https:' && !url.port && url.hostname.length <= 253 &&
+      /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(url.hostname)),
   'Invalid origin')
 }
 
-export const profile = 'suuqe-tunnel-v2'
-export const slhAlgorithm = 'slh-dsa-shake-256f'
 const signAsync = promisify(sign)
 const pss = { padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 48 }
 
@@ -53,18 +60,24 @@ function checkRsa(key: KeyObject) {
     key.asymmetricKeyDetails.publicExponent === 65537n)
 }
 
-function publicKeys(rsa: string, slh: string) {
-  const key = createPublicKey({ key: Buffer.from(rsa, 'base64'), format: 'der', type: 'spki' })
+// Both inputs are canonical base64 without line breaks. Match DirectoryService.cs.
+function fingerprint(rsa: string, slh: string) {
+  return createHash('sha256').update([profile, 'id', rsa, slh].join('\n')).digest('hex')
+}
+
+export function publicKeys(peer: z.infer<typeof publicIdentity>) {
+  const { publicKey, slhPublicKey } = peer
+  requireValid(fingerprint(publicKey, slhPublicKey) === peer.id)
+  const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), format: 'der', type: 'spki' })
   checkRsa(key)
-  requireValid(key.export({ format: 'der', type: 'spki' }).toString('base64') === rsa)
+  requireValid(key.export({ format: 'der', type: 'spki' }).toString('base64') === publicKey)
   return {
     rsa: key,
-    slh: createPublicKey({ format: 'raw-public', asymmetricKeyType: slhAlgorithm, key: decode(slh, 64) })
+    slh: createPublicKey({ format: 'raw-public', asymmetricKeyType: slhAlgorithm, key: decode(slhPublicKey, 64) })
   }
 }
 
 export function identity(config: AgentConfig) {
-  checkOrigin(config.origin, config.local)
   const key = createPrivateKey({
     key: Buffer.from(config.privateKey, 'base64'), type: 'pkcs8', format: 'der'
   })
@@ -72,52 +85,20 @@ export function identity(config: AgentConfig) {
   const slhKey = createPrivateKey({
     format: 'raw-private', asymmetricKeyType: slhAlgorithm, key: decode(config.slhPrivateKey, 128)
   })
-  return {
-    id: config.id, origin: config.origin, key, slhKey,
-    issuer: publicKeys(config.issuerKey, config.issuerSlhKey),
-    pin: createPublicKey(key).export({ format: 'der', type: 'spki' }).toString('base64'),
-    slhPin: createPublicKey(slhKey).export({ format: 'raw-public' }).toString('base64')
-  }
+  const publicKey = createPublicKey(key).export({ format: 'der', type: 'spki' }).toString('base64')
+  const slhPublicKey = createPublicKey(slhKey).export({ format: 'raw-public' }).toString('base64')
+  const id = fingerprint(publicKey, slhPublicKey)
+  return { id, key, slhKey, peer: { id, publicKey, slhPublicKey } }
 }
 
 export type Identity = ReturnType<typeof identity>
 
-const grantSchema = z.object({
-  profile: z.literal(profile),
-  sub: field, aud: field, scope: z.literal(scope), sender: field,
-  senderKey: field, senderSlhKey: field, recipientKey: field, recipientSlhKey: field,
-  origin: field, jti: field, iat: z.int(), exp: z.int()
-})
-
-export type Grant = Awaited<ReturnType<typeof verifyGrant>>
-
-export async function verifyGrant(token: string, self: Identity, recipient: string) {
-  const parts = token.split('.')
-  const tail = parts.pop()
-  requireValid(parts.length === 3 && tail && tail.length === 66475)
-  const jwt = parts.join('.')
-  const { payload } = await jwtVerify(jwt, self.issuer.rsa, {
-    algorithms: ['PS384'], issuer: 'suuqe-tunnel-pilot', audience: recipient,
-    requiredClaims: ['exp', 'iat', 'sub', 'jti'], maxTokenAge: 60
-  })
-  const signature = Buffer.from(tail, 'base64url')
-  requireValid(signature.length === 49856 && signature.toString('base64url') === tail &&
-    verify(null, Buffer.from([profile, 'grant', jwt].join('\n')), self.issuer.slh, signature))
-  const grant = grantSchema.parse(payload)
-  requireValid(grant.exp > grant.iat && grant.exp - grant.iat <= 60)
-  return {
-    ...grant, caller: publicKeys(grant.senderKey, grant.senderSlhKey),
-    target: publicKeys(grant.recipientKey, grant.recipientSlhKey)
-  }
-}
-
 export const proofSchema = z.strictObject({ rsa: field, slh: field })
 type Proof = z.infer<typeof proofSchema>
 
-// Fields are fixed-format. The second signature also authenticates the first.
 type ProofFields =
-  | ['register', id: string, origin: string, nonce: string, rsa: string, slh: string]
-  | ['hello', grantHash: string, clientNonce: string, kemKey: string]
+  | ['register', id: string, origin: string, issued: string]
+  | ['hello', accessHash: string, clientNonce: string, kemKey: string]
   | ['peer', helloHash: string, session: string, ciphertext: string]
 
 export async function proof(self: Identity, ...fields: ProofFields): Promise<Proof> {
@@ -133,34 +114,32 @@ export function verifyProof(keys: ReturnType<typeof publicKeys>, signed: Proof, 
   requireValid(verify(null, Buffer.from(message + '\n' + signed.rsa), keys.slh, decode(signed.slh, 49856)))
 }
 
-type Registration = { sender: string }
-type GrantRequest = Permission & { seconds?: number }
+export async function registration(self: Identity, origin: string, issued = now()) {
+  return { ...self.peer, origin, issued, proof: await proof(self, 'register', self.id, origin, String(issued)) }
+}
 
-export function directory(config: RegistryConfig, action: 'grant', body: GrantRequest,
-  credential: string): Promise<{ grant: string }>
-export function directory(config: RegistryConfig, action: 'register', body: Registration,
-  credential: string): Promise<{ registered: string }>
-export function directory(config: RegistryConfig, action: 'revoke', body: Permission,
-  credential: string): Promise<{ revoked: true }>
-export async function directory(config: RegistryConfig, action: 'grant' | 'register' | 'revoke',
-  body: Registration | GrantRequest, credential: string) {
+export function validateRecord(record: DirectoryRecord, id: string, local?: boolean) {
+  checkOrigin(record.origin, local)
+  requireValid(record.id === id && record.issued <= now() + 30 &&
+    record.until === record.issued + lifetime && record.until > now())
+  return publicKeys(record)
+}
+
+export async function directory(config: RegistryConfig, action: 'register' | 'lookup',
+  body: Awaited<ReturnType<typeof registration>> | { id: string }) {
   checkOrigin(config.registry, config.local)
-  requireValid(validNonce(credential), 'Missing pilot credential')
   const response = await fetch(config.registry + '/api/tunnel/' + action, {
-    method: 'POST', headers: {
-      authorization: 'Bearer ' + credential, 'content-type': 'application/json'
-    },
+    method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(8000)
   })
   if (!response.ok) throw new Error('Registry HTTP ' + response.status)
-  const data: unknown = await response.json()
-  switch (action) {
-    case 'grant': return z.object({ grant: z.string().min(1) }).parse(data)
-    case 'register': return z.object({ registered: z.string() }).parse(data)
-    case 'revoke': return z.object({ revoked: z.literal(true) }).parse(data)
+  let text = ''
+  for await (const chunk of response.body ?? []) {
+    requireValid(text.length + chunk.length <= 4096)
+    text += Buffer.from(chunk).toString('latin1')
   }
-}
-
-export function permission(config: Pick<CallerConfig, 'id' | 'user' | 'recipient'>): Permission {
-  return { user: config.user, sender: config.id, recipient: config.recipient, scope }
+  const record = recordSchema.parse(JSON.parse(text))
+  validateRecord(record, body.id, config.local)
+  if ('origin' in body) requireValid(record.origin === body.origin && record.issued === body.issued)
+  return record
 }

@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import {
-  completed, getParams, request as rpcRequest, rpcId, sendParams, working,
+  completed, getParams, immediateParams, pollSeconds, request as rpcRequest, rpcId, sendParams, working,
   type RpcReply, type Snapshot, type StreamEvent
 } from './protocol.js'
-import { type AgentConfig, type Grant, identity, proof, requireValid, validNonce } from './auth.js'
-import { accept, authenticate, open, seal, type SessionKeys } from './session.js'
+import { type ReceiverConfig, checkOrigin, identity, requireValid, validNonce } from './auth.js'
+import { type Access, accept, authenticate, open, seal, type SessionKeys } from './session.js'
 
 const duration = 2600
 interface StoredTask {
@@ -19,13 +19,11 @@ interface StoredTask {
 }
 
 interface PendingSession {
-  grant: Grant
+  access: Access
   keys: SessionKeys
   until: number
   timer: NodeJS.Timeout
 }
-
-const controlRequest = z.object({ nonce: z.string() })
 
 async function readBody(request: http.IncomingMessage) {
   const parts: Buffer[] = []
@@ -33,7 +31,7 @@ async function readBody(request: http.IncomingMessage) {
   for await (const chunk of request) {
     requireValid(Buffer.isBuffer(chunk))
     size += chunk.length
-    requireValid(size <= (request.url === '/peer' ? 150 * 1024 : 16384))
+    requireValid(size <= (request.url === '/peer' ? 80 * 1024 : 16384))
     parts.push(chunk)
   }
   return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts))
@@ -50,16 +48,17 @@ function snapshot(task: StoredTask): Snapshot {
 
 async function serveRpc(
   response: http.ServerResponse,
-  grant: Grant,
+  access: Access,
   key: Buffer,
   input: unknown,
   tasks: Map<string, StoredTask>,
-  version: unknown
+  version: unknown,
+  prefer: http.IncomingHttpHeaders['prefer']
 ) {
-  const expires = grant.exp * 1000
+  const expires = access.exp * 1000
   async function reply(rpc: RpcReply) {
     const compact = await seal(key, 0, rpc)
-    requireValid(Date.now() < expires)
+    requireValid(!response.destroyed && Date.now() < expires)
     response.writeHead(200, { 'Content-Type': 'application/jose' })
     response.end(compact)
   }
@@ -79,15 +78,31 @@ async function serveRpc(
     reply({ ...envelope, error: { code, message } })
   if (version !== '1.0') return error(-32009, 'Version not supported')
 
-  const owner = JSON.stringify([grant.sub, grant.sender, grant.senderKey, grant.senderSlhKey, grant.aud, grant.scope])
+  const owner = JSON.stringify([access.user, access.sender.id, access.recipient, access.scope])
   if (method === 'GetTask') {
     const lookup = getParams.safeParse(params)
     const task = lookup.success ? tasks.get(lookup.data.id) : undefined
     if (!task || task.owner !== owner) return error(-32001, 'Task not found')
+    // Prefer affects timing only. A normal GetTask remains an immediate snapshot.
+    const wait = Math.min(task.ready, expires, Date.now() + pollSeconds * 1000) - Date.now()
+    if (prefer === 'wait=' + pollSeconds && wait > 0) {
+      const stop = new AbortController()
+      const cancel = () => stop.abort()
+      response.once('close', cancel)
+      try {
+        if (response.destroyed) return
+        await delay(wait, undefined, { signal: stop.signal })
+      } finally {
+        response.off('close', cancel)
+      }
+      if (tasks.get(task.id) !== task) return error(-32001, 'Task not found')
+    }
     return reply({ ...envelope, result: snapshot(task) })
   }
-  if (method !== 'SendStreamingMessage') return error(-32601, 'Method not found')
-  if (!sendParams.safeParse(params).success) return error(-32602, 'Expected inventory request')
+  if (method !== 'SendStreamingMessage' && method !== 'SendMessage')
+    return error(-32601, 'Method not found')
+  const schema = method === 'SendMessage' ? immediateParams : sendParams
+  if (!schema.safeParse(params).success) return error(-32602, 'Expected inventory request')
 
   if (tasks.size >= 512) return error(-32603, 'Busy')
   const task: StoredTask = {
@@ -96,6 +111,7 @@ async function serveRpc(
   }
   tasks.set(task.id, task)
   setTimeout(() => tasks.delete(task.id), 60000).unref()
+  if (method === 'SendMessage') return reply({ ...envelope, result: { task: snapshot(task) } })
 
   const stop = new AbortController()
   const timeout = setTimeout(() => response.end(), Math.max(0, expires - Date.now()))
@@ -122,28 +138,21 @@ async function serveRpc(
   response.end()
 }
 
-export function receiver(config: AgentConfig) {
+export function receiver(config: ReceiverConfig) {
+  checkOrigin(config.origin, config.local)
   const self = identity(config)
   const pending = new Map<string, PendingSession>()
   const seen = new Set<string>()
   const tasks = new Map<string, StoredTask>()
   async function handle(request: http.IncomingMessage, response: http.ServerResponse) {
     response.setHeader('Cache-Control', 'no-store')
-    if (request.method !== 'POST' || !['/control', '/peer', '/rpc'].includes(request.url ?? ''))
+    if (request.method !== 'POST' || !['/peer', '/rpc'].includes(request.url ?? ''))
       return response.writeHead(404).end()
     const raw = await readBody(request)
-    if (request.url === '/control') {
-      const { nonce: challenge } = controlRequest.parse(JSON.parse(raw))
-      requireValid(validNonce(challenge))
-      const signed = await proof(self, 'register', self.id, self.origin, challenge, self.pin, self.slhPin)
-      response.setHeader('Content-Type', 'application/json')
-      return response.end(JSON.stringify(signed))
-    }
-
     if (request.url === '/peer') {
       requireValid(pending.size < 128 && seen.size < 1024)
-      const hello = await authenticate(self, raw)
-      const expires = hello.grant.exp * 1000
+      const hello = authenticate(self, config, raw)
+      const expires = hello.access.exp * 1000
       requireValid(!seen.has(hello.clientNonce) && Date.now() < expires)
       seen.add(hello.clientNonce)
       setTimeout(() => seen.delete(hello.clientNonce), expires - Date.now()).unref()
@@ -158,7 +167,7 @@ export function receiver(config: AgentConfig) {
         keys.destroy()
         pending.delete(sessionId)
       }, until - Date.now()).unref()
-      pending.set(sessionId, { grant: hello.grant, keys, until, timer })
+      pending.set(sessionId, { access: hello.access, keys, until, timer })
       response.setHeader('Content-Type', 'application/json')
       return response.end(body)
     }
@@ -173,7 +182,8 @@ export function receiver(config: AgentConfig) {
     try {
       const input = await open(session.keys.request, 0, raw)
       requireValid(Date.now() < session.until)
-      await serveRpc(response, session.grant, session.keys.response, input, tasks, request.headers['a2a-version'])
+      await serveRpc(response, session.access, session.keys.response, input, tasks,
+        request.headers['a2a-version'], request.headers.prefer)
     } finally {
       session.keys.destroy()
     }

@@ -1,13 +1,45 @@
 import http from 'node:http'
+import { resolve4 } from 'node:dns/promises'
+import { BlockList, isIPv4 } from 'node:net'
 import https from 'node:https'
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { Socket } from 'node:net'
-import { begin, finish, open, seal, type SessionKeys } from './session.js'
+import { type Access, accessFor, begin, finish, open, seal, type SessionKeys } from './session.js'
 import {
-  completed, responseFrame, snapshotSchema, streamEvent, working,
+  completed, pollSeconds, responseFrame, snapshotSchema, streamEvent, taskResult, working,
   type Request, type Snapshot, type StreamEvent
 } from './protocol.js'
-import { type CallerConfig, checkOrigin, identity, requireValid, verifyGrant } from './auth.js'
+import {
+  type CallerConfig, type DirectoryRecord, type Identity, identity, requireValid, validateRecord
+} from './auth.js'
+
+// A directory record can point at an untrusted DNS zone. Connect only to a
+// vetted address, retaining the hostname for SNI and certificate verification.
+const blocked = new BlockList()
+for (const cidr of [
+  '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
+  '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.31.196.0/24', '192.52.193.0/24',
+  '192.88.99.0/24', '192.168.0.0/16', '192.175.48.0/24', '198.18.0.0/15', '198.51.100.0/24',
+  '203.0.113.0/24', '224.0.0.0/3', '168.63.129.16/32'
+]) {
+  const [address, bits] = cidr.split('/')
+  blocked.addSubnet(address!, Number(bits))
+}
+export function publicAddress(ip: string) {
+  return isIPv4(ip) && !blocked.check(ip)
+}
+
+async function peerAgent(origin: string, local?: boolean) {
+  const options = { keepAlive: true, maxSockets: 1 }
+  if (local) return new http.Agent(options)
+  const address = (await resolve4(new URL(origin).hostname)).find(publicAddress)
+  requireValid(address)
+  return new https.Agent({
+    ...options, family: 4,
+    lookup: (_host, _options, done) => done(null, address, 4)
+  })
+}
 
 function post(
   transport: typeof http | typeof https,
@@ -57,48 +89,61 @@ export function requestFor(taskId?: string | null): Request {
   }
 }
 
-export async function* call(
-  config: CallerConfig, token: string, rpc: Request = requestFor()
-): AsyncGenerator<StreamEvent | Snapshot> {
-  const self = identity(config)
-  const grant = await verifyGrant(token, self, config.recipient)
-  requireValid(grant.sender === self.id && grant.senderKey === self.pin &&
-    grant.senderSlhKey === self.slhPin && grant.sub === config.user)
-  checkOrigin(grant.origin, config.local)
-  const transport = config.local === true ? http : https
-  const agent = new transport.Agent({ keepAlive: true, maxSockets: 1 })
-  const expires = grant.exp * 1000
-  const deadline = AbortSignal.timeout(Math.max(1, expires - Date.now() + 250))
-  const handshake = await begin(self, token)
+export function deliveryFor(origin: string, mode: CallerConfig['delivery'] = 'auto') {
+  if (mode !== 'auto') return mode
+  return new URL(origin).hostname.endsWith('.trycloudflare.com') ? 'poll' : 'sse'
+}
+
+interface Conversation {
+  self: Identity
+  target: ReturnType<typeof validateRecord>
+  access: Access
+  transport: typeof http | typeof https
+  agent: http.Agent
+  deadline: AbortSignal
+}
+
+// Each RPC has its own one-use handshake and keys. Only SSE yields intermediate
+// frames here. A unary exchange returns its authenticated task to the caller.
+async function* exchange(
+  conversation: Conversation, rpc: Request, wait = false
+): AsyncGenerator<StreamEvent, Snapshot | undefined> {
+  const { self, target, access, transport, agent, deadline } = conversation
+  const expires = access.exp * 1000
+  requireValid(Date.now() < expires, 'Access expired')
+  const handshake = await begin(self, access)
   let keys: SessionKeys | undefined
   try {
-    const hello = await post(transport, agent, grant.origin + '/peer', {
+    const hello = await post(transport, agent, access.origin + '/peer', {
       'Content-Type': 'application/json'
     }, handshake.body, AbortSignal.any([deadline, AbortSignal.timeout(5000)]))
     const socket = hello.socket
-    const session = await finish(handshake, grant, await readSmall(hello))
+    const session = await finish(handshake, target, await readSmall(hello))
     handshake.secretKey.fill(0)
     keys = session.keys
     requireValid(socket && Date.now() < expires)
     const body = await seal(keys.request, 0, rpc)
-    const response = await post(transport, agent, grant.origin + '/rpc', {
+    const response = await post(transport, agent, access.origin + '/rpc', {
       'X-Session': session.sessionId, 'A2A-Version': '1.0',
-      'Content-Type': 'application/jose', Accept: 'text/event-stream, application/jose'
+      'Content-Type': 'application/jose',
+      Accept: rpc.method === 'SendStreamingMessage' ? 'text/event-stream, application/jose' : 'application/jose',
+      ...(wait && { Prefer: 'wait=' + pollSeconds })
     }, body, deadline, socket)
     let sequence = 0
     async function verified(compact: string): Promise<unknown> {
       const frame = responseFrame.parse(await open(session.keys.response, sequence++, compact))
-      requireValid(Date.now() < expires, 'Grant expired')
+      requireValid(Date.now() < expires, 'Access expired')
       requireValid(frame.id === rpc.id)
       if (frame.error) throw new Error('RPC error ' + frame.error.code)
       return frame.result
     }
 
     if (response.headers['content-type'] === 'application/jose') {
-      const result = snapshotSchema.parse(await verified(await readSmall(response)))
+      const value = await verified(await readSmall(response))
+      if (rpc.method === 'SendMessage') return taskResult.parse(value).task
+      const result = snapshotSchema.parse(value)
       requireValid(rpc.method === 'GetTask' && result.id === rpc.params.id)
-      yield result
-      return
+      return result
     }
     requireValid(response.headers['content-type'] === 'text/event-stream' && rpc.method === 'SendStreamingMessage')
     let pending = ''
@@ -128,6 +173,66 @@ export async function* call(
   } finally {
     handshake.secretKey.fill(0)
     keys?.destroy()
+  }
+}
+
+async function* followTask(conversation: Conversation, task: Snapshot): AsyncGenerator<StreamEvent> {
+  const { deadline, access } = conversation
+  const expires = access.exp * 1000
+  requireValid(task.status.state === working)
+  yield { task }
+  let retried = false
+  while (Date.now() < expires) {
+    const started = Date.now()
+    let snapshot: Snapshot | undefined
+    try {
+      snapshot = yield* exchange(conversation, requestFor(task.id), true)
+    } catch (error) {
+      // Only retry a read after a transient disconnect. Never resubmit SendMessage.
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (retried || !code || !['ECONNRESET', 'EPIPE', 'ETIMEDOUT'].includes(code)) throw error
+      retried = true
+      await delay(250, undefined, { signal: deadline })
+      continue
+    }
+    requireValid(snapshot && snapshot.id === task.id && snapshot.contextId === task.contextId)
+    if (snapshot.status.state === working) {
+      // A proxy may strip Prefer. Bound the rate even when the peer responds immediately.
+      const pause = started + 1000 - Date.now()
+      if (pause > 0) await delay(pause, undefined, { signal: deadline })
+      continue
+    }
+    const ref = { taskId: task.id, contextId: task.contextId }
+    for (const artifact of snapshot.artifacts) {
+      requireValid(Date.now() < expires, 'Access expired')
+      yield { artifactUpdate: { ...ref, artifact, lastChunk: true } }
+    }
+    requireValid(Date.now() < expires, 'Access expired')
+    yield { statusUpdate: { ...ref, status: snapshot.status } }
+    return
+  }
+  throw new Error('Access expired')
+}
+
+export async function* call(
+  config: CallerConfig, record: DirectoryRecord, rpc: Request = requestFor()
+): AsyncGenerator<StreamEvent | Snapshot> {
+  const self = identity(config)
+  const target = validateRecord(record, config.recipient, config.local)
+  const access = accessFor(self, config, record)
+  const transport = config.local === true ? http : https
+  const agent = await peerAgent(access.origin, config.local)
+  const deadline = AbortSignal.timeout(Math.max(1, access.exp * 1000 - Date.now() + 250))
+  const conversation = { self, target, access, transport, agent, deadline }
+  try {
+    // Choose before submitting. A failed stream may already have created a task.
+    if (rpc.method === 'SendStreamingMessage' && deliveryFor(record.origin, config.delivery) === 'poll') {
+      rpc = { ...rpc, method: 'SendMessage', params: { ...rpc.params, configuration: { returnImmediately: true } } }
+    }
+    const task = yield* exchange(conversation, rpc)
+    if (task && rpc.method === 'SendMessage') yield* followTask(conversation, task)
+    else if (task) yield task
+  } finally {
     agent.destroy()
   }
 }

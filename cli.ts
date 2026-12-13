@@ -3,18 +3,20 @@ import { generateKeyPairSync, sign, verify } from 'node:crypto'
 import { once } from 'node:events'
 import { createRequire } from 'node:module'
 import { z } from 'zod'
-import { agentConfig, callerConfig, directory, permission, registryConfig, scope, slhAlgorithm } from './auth.js'
+import {
+  agentConfig, agentId, callerConfig, checkOrigin, directory, identity,
+  receiverConfig, recordSchema, registration, registryConfig, slhAlgorithm
+} from './auth.js'
 import { checkKem } from './session.js'
-import { call, requestFor } from './caller.js'
+import { call, deliveryFor, requestFor } from './caller.js'
 import { receiver } from './receiver.js'
 
-const field = z.string().min(1)
-const serve = agentConfig.extend({ port: z.int().min(0).max(65535) })
-const operator = registryConfig.extend({ id: field, operatorToken: field })
-const revoke = operator.extend({ sender: field, user: field })
+const serve = receiverConfig.extend({ port: z.int().min(1).max(65535) }).strict()
+const register = agentConfig.extend({ ...registryConfig.shape, origin: z.string() }).strict()
+const lookup = registryConfig.extend({ id: agentId }).strict()
 const caller = z.union([
-  callerConfig.extend({ grant: field }),
-  callerConfig.extend({ ...registryConfig.shape, userToken: field, grant: z.null().optional() })
+  callerConfig.extend({ record: recordSchema }).strict(),
+  callerConfig.extend(registryConfig.shape).strict()
 ])
 
 const [major = 0, minor = 0] = process.versions.node.split('.').map(Number)
@@ -35,6 +37,7 @@ Open your coding agent in ${source ? 'this folder' : 'the project with this clie
   Run ${command} self-test locally.
   Tell me what is missing for sending or receiving. Ask which role
   I want before connecting. Use private config files via stdin.
+  Verify peer IDs independently. Only allow the sender I approve.
   Never print secrets or ask me to paste keys or tokens into chat.
 
 View commands with ${command} --help`)
@@ -46,11 +49,13 @@ function usage() {
   ${command} self-test                   Check crypto with temporary keys
   ${command} handoff                     Show instructions for your agent
   ${command} serve < agent.json          Start a loopback receiver
-  ${command} register < operator.json    Register the running receiver
-  ${command} send < caller.json          Stream verified inventory results
+  ${command} id < keys.json              Print the public agent ID
+  ${command} register < register.json    Register, update or renew a signed mapping
+  ${command} lookup < lookup.json        Resolve one public agent ID
+  ${command} send < caller.json          Read inventory via SSE or long polling
   ${command} get TASK_ID < caller.json   Recover a task
-  ${command} revoke < revoke.json        Stop issuing new grants
 
+Quick Tunnel hostnames use encrypted HTTP long polling automatically.
 Use private JSON files outside the repository. No keys are generated on startup.`)
 }
 
@@ -60,11 +65,11 @@ function progress(message: string) {
 
 async function main() {
   const [action, taskId, ...extra] = process.argv.slice(2)
-  if (runtimeTooOld && !['register', 'revoke'].includes(action ?? ''))
+  if (runtimeTooOld)
     console.error(`Node ${process.versions.node} detected. Use Node 24.15+ with OpenSSL 3.5+ for SLH-DSA.\n`)
   if (action === 'handoff' || (!action && interactive)) return handoff()
   if (!action || ['help', '--help', '-h'].includes(action)) return usage()
-  if (!['self-test', 'serve', 'register', 'revoke', 'send', 'get'].includes(action) ||
+  if (!['self-test', 'serve', 'id', 'register', 'lookup', 'send', 'get'].includes(action) ||
       (action === 'get' ? !taskId : taskId !== undefined) || extra.length) {
     console.error('Invalid arguments. Use ' + command + ' --help for the command list.')
     process.exitCode = 2
@@ -76,7 +81,7 @@ async function main() {
     process.exitCode = 2
     return
   }
-  if (runtimeTooOld && !['register', 'revoke'].includes(action)) {
+  if (runtimeTooOld) {
     process.exitCode = 1
     return
   }
@@ -92,7 +97,10 @@ async function main() {
   }
   progress('Reading configuration from stdin until end of input…')
   let input = ''
-  for await (const chunk of process.stdin.setEncoding('utf8')) input += chunk
+  for await (const chunk of process.stdin.setEncoding('utf8')) {
+    input += chunk
+    if (input.length > 512 * 1024) throw new Error('Configuration too large')
+  }
   let data: unknown
   try {
     data = JSON.parse(input)
@@ -110,35 +118,41 @@ async function main() {
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('Missing listener')
     console.log('Listening on 127.0.0.1:' + address.port)
+  } else if (action === 'id') {
+    console.log(identity(agentConfig.strict().parse(data)).id)
   } else if (action === 'register') {
-    const config = operator.parse(data)
-    progress('Requesting endpoint verification from the registry…')
-    await directory(config, action, { sender: config.id }, config.operatorToken)
-    console.log('Registered')
-  } else if (action === 'revoke') {
-    const config = revoke.parse(data)
-    const rule = { user: config.user, sender: config.sender, recipient: config.id, scope }
-    progress('Revoking permission at the registry…')
-    await directory(config, action, rule, config.operatorToken)
-    console.log('Revoked')
+    const config = register.parse(data)
+    checkOrigin(config.origin, config.local)
+    progress('Signing the agent ID and origin with both keys…')
+    const signed = await registration(identity(config), config.origin)
+    console.log(JSON.stringify(await directory(config, 'register', signed)))
+  } else if (action === 'lookup') {
+    const config = lookup.parse(data)
+    console.log(JSON.stringify(await directory(config, 'lookup', { id: config.id })))
   } else if (action === 'send' || (action === 'get' && taskId)) {
     const config = caller.parse(data)
-    if ('userToken' in config) progress('Requesting a short-lived grant…')
-    const token = 'userToken' in config
-      ? (await directory(config, 'grant', permission(config), config.userToken)).grant
-      : config.grant
-    progress('Verifying the grant and establishing an encrypted session…')
+    const record = 'record' in config ? config.record : await directory(config, 'lookup', { id: config.recipient })
+    if (action === 'send') progress(deliveryFor(record.origin, config.delivery) === 'poll'
+      ? 'Using encrypted HTTP long polling…' : 'Using encrypted Server-Sent Events…')
+    progress('Authenticating the receiver and establishing an encrypted session…')
     let first = true
-    for await (const event of call(config, token, requestFor(action === 'get' ? taskId : null))) {
+    for await (const event of call(config, record, requestFor(action === 'get' ? taskId : null))) {
       if (first) progress(action === 'get' ? 'Verified task snapshot.' : 'Receiving verified events…')
       first = false
       console.log(JSON.stringify(event))
     }
-    if (action === 'send') progress('Stream complete.')
+    if (action === 'send') progress('Task complete.')
   } else throw new Error('Invalid command')
 }
 
-main().catch(() => {
+main().catch((error: unknown) => {
+  if (error instanceof Error && /^Registry HTTP [0-9]{3}$/.test(error.message)) {
+    console.error(error.message)
+    if (process.argv[2] === 'register' && error.message.endsWith('409'))
+      console.error('Use a newer signed timestamp. Check your clock and retry after the next second.')
+    process.exitCode = 1
+    return
+  }
   if (process.argv[2] === 'self-test') console.error('Crypto self-test failed. Check the native helper and Node crypto support.')
   else console.error('Pilot operation failed or stream incomplete')
   process.exitCode = 1
